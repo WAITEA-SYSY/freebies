@@ -48,6 +48,17 @@ fn rich_bold(text: &str, size: f32, color: Color32) -> RichText {
     RichText::new(text).size(size).family(bold()).color(color)
 }
 
+/// 844 568 -> "844 тыс. отзывов", 1 191 730 -> "1,2 млн отзывов"
+fn fmt_popularity(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1} млн отзывов", n as f64 / 1_000_000.0).replace('.', ",")
+    } else if n >= 1_000 {
+        format!("{} тыс. отзывов", n / 1000)
+    } else {
+        format!("{n} отзывов")
+    }
+}
+
 fn setup_style(ctx: &egui::Context) {
     // Segoe UI из системы: кириллица и привычный вид (в exe не встраиваем)
     let mut fonts = egui::FontDefinitions::default();
@@ -138,6 +149,7 @@ enum Filter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sort {
+    Popularity,
     Discount,
     Savings,
     Price,
@@ -284,7 +296,7 @@ impl FreebiesApp {
             last_updated: None,
             tab: Tab::Discounts,
             filter: Filter::All,
-            sort: Sort::Discount,
+            sort: Sort::Popularity,
             status: "Готово".into(),
             textures: HashMap::new(),
             pending_imgs: HashSet::new(),
@@ -334,11 +346,11 @@ impl FreebiesApp {
                 free: vec![],
                 errors: vec![],
             };
-            match core::fetch_epic_discounts(&cfg, 25) {
+            match core::fetch_epic_discounts(&cfg, 160) {
                 Ok(v) => res.epic_disc = v,
                 Err(e) => res.errors.push(format!("Epic скидки: {e}")),
             }
-            match core::fetch_steam_discounts(&cfg, 25) {
+            match core::fetch_steam_discounts(&cfg, 220) {
                 Ok(v) => res.steam_disc = v,
                 Err(e) => res.errors.push(format!("Steam скидки: {e}")),
             }
@@ -395,6 +407,7 @@ impl FreebiesApp {
                         self.steam_disc.len(),
                         self.free.len()
                     );
+                    core::log(&format!("данные обновлены: {}", self.status));
                     if !self.errors.is_empty() {
                         self.status.push_str(&format!(" · ошибки: {}", self.errors.join("; ")));
                     }
@@ -558,6 +571,7 @@ impl FreebiesApp {
                         (Sort::Price, "по цене"),
                         (Sort::Savings, "по экономии"),
                         (Sort::Discount, "по % скидки"),
+                        (Sort::Popularity, "по популярности"),
                     ] {
                         if chip_button(ui, name, self.sort == s).clicked() {
                             self.sort = s;
@@ -613,7 +627,7 @@ impl FreebiesApp {
             });
             return;
         }
-        let mut items: Vec<Discount> = self
+        let items: Vec<Discount> = self
             .epic_disc
             .iter()
             .chain(self.steam_disc.iter())
@@ -624,7 +638,28 @@ impl FreebiesApp {
             })
             .cloned()
             .collect();
+        // если одна и та же игра есть в обоих магазинах — оставляем вариант дешевле
+        let mut seen_titles: HashMap<String, usize> = HashMap::new();
+        let mut deduped: Vec<Discount> = Vec::with_capacity(items.len());
+        for it in items {
+            let norm = core::norm_title(&it.title);
+            if let Some(&idx) = seen_titles.get(&norm) {
+                if it.new_cents < deduped[idx].new_cents {
+                    deduped[idx] = it;
+                }
+            } else {
+                seen_titles.insert(norm, deduped.len());
+                deduped.push(it);
+            }
+        }
+        let mut items = deduped;
         match self.sort {
+            Sort::Popularity => items.sort_by(|a, b| {
+                b.popularity
+                    .cmp(&a.popularity)
+                    .then(b.discount.cmp(&a.discount))
+                    .then((b.old_cents - b.new_cents).cmp(&(a.old_cents - a.new_cents)))
+            }),
             Sort::Savings => items.sort_by(|a, b| {
                 (b.old_cents - b.new_cents)
                     .cmp(&(a.old_cents - a.new_cents))
@@ -705,6 +740,13 @@ impl FreebiesApp {
                                 .size(11.5)
                                 .color(MUTED),
                         );
+                        if it.popularity > 0 {
+                            ui.label(
+                                RichText::new(format!("★ {}", fmt_popularity(it.popularity)))
+                                    .size(11.5)
+                                    .color(AMBER),
+                            );
+                        }
                     });
                 });
                 ui.add_space(8.0);

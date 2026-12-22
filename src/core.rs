@@ -395,6 +395,8 @@ pub struct Discount {
     pub currency: String,
     pub url: String,
     pub image: String,
+    /// Популярность: число отзывов Steam (0 — неизвестно / игры нет в Steam).
+    pub popularity: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -406,6 +408,179 @@ pub struct FreeGame {
     pub offer_id: Option<String>,
     pub appid: Option<String>,
     pub kind: String,
+}
+
+// ---------------------------------------------------------------------------
+//  популярность: число отзывов Steam (для Epic — через поиск Steam по названию)
+// ---------------------------------------------------------------------------
+const POP_TTL_FOUND: i64 = 7 * 24 * 3600;
+const POP_TTL_MISS: i64 = 24 * 3600;
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+struct PopEntry {
+    #[serde(default)]
+    reviews: u64,
+    #[serde(default)]
+    at: i64,
+}
+
+enum PopSource {
+    SteamAppid(String),
+    EpicTitle(String),
+}
+
+fn pop_cache_path() -> PathBuf {
+    data_dir().join("popularity.json")
+}
+
+fn load_pop_cache() -> HashMap<String, PopEntry> {
+    fs::read_to_string(pop_cache_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_pop_cache(cache: &HashMap<String, PopEntry>) {
+    if let Ok(json) = serde_json::to_string(cache) {
+        let tmp = pop_cache_path().with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, pop_cache_path());
+        }
+    }
+}
+
+/// "Nioh 2 – The Complete Edition" и "Nioh 2: The Complete Edition" -> одно и то же
+pub fn norm_title(s: &str) -> String {
+    let low = s.to_lowercase();
+    let mut out = String::with_capacity(low.len());
+    for ch in low.chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn steam_reviews_for_appid(appid: &str) -> u64 {
+    let url = format!("{STEAM_APPDETAILS_URL}?appids={appid}&cc=RU&l=en");
+    let v = match http_get(&url, false)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    {
+        Some(v) => v,
+        None => return 0,
+    };
+    v.get(appid)
+        .filter(|e| e.get("success").and_then(|s| s.as_bool()) == Some(true))
+        .and_then(|e| e.get("data"))
+        .and_then(|d| d.pointer("/recommendations/total"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0)
+}
+
+/// Ищет игру в Steam по точному (нормализованному) названию -> appid.
+fn steam_find_appid(title: &str) -> Option<String> {
+    let want = norm_title(title);
+    if want.is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://store.steampowered.com/api/storesearch/?term={}&cc=RU&l=en&type=app",
+        url_encode(title)
+    );
+    let v: serde_json::Value = http_get(&url, false)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    for it in v.get("items")?.as_array()? {
+        let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if norm_title(name) == want {
+            if let Some(id) = it.get("id") {
+                let s = match id.as_str() {
+                    Some(s) => s.to_string(),
+                    None => id.as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                };
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn epic_title_reviews(title: &str) -> u64 {
+    match steam_find_appid(title) {
+        Some(appid) => steam_reviews_for_appid(&appid),
+        None => 0,
+    }
+}
+
+/// Параллельно (до 8 потоков) дозагружает популярность; свежие значения берёт из кэша.
+fn resolve_popularity(jobs: Vec<(String, PopSource)>) -> HashMap<String, u64> {
+    let mut cache = load_pop_cache();
+    let now = chrono::Utc::now().timestamp();
+    let mut results: HashMap<String, u64> = HashMap::new();
+    let mut todo: Vec<(String, PopSource)> = Vec::new();
+    for (key, src) in jobs {
+        if let Some(e) = cache.get(&key) {
+            let ttl = if e.reviews > 0 { POP_TTL_FOUND } else { POP_TTL_MISS };
+            if now - e.at < ttl {
+                results.insert(key, e.reviews);
+                continue;
+            }
+        }
+        todo.push((key, src));
+    }
+    if todo.is_empty() {
+        return results;
+    }
+
+    let todo = std::sync::Arc::new(todo);
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<(String, u64)>();
+    let workers = 8.min(todo.len());
+    let mut handles = Vec::new();
+    for _ in 0..workers {
+        let todo = todo.clone();
+        let next = next.clone();
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if i >= todo.len() {
+                break;
+            }
+            let (key, src) = &todo[i];
+            let reviews = match src {
+                PopSource::SteamAppid(appid) => steam_reviews_for_appid(appid),
+                PopSource::EpicTitle(title) => epic_title_reviews(title),
+            };
+            let _ = tx.send((key.clone(), reviews));
+            std::thread::sleep(Duration::from_millis(40));
+        }));
+    }
+    drop(tx);
+    for (key, reviews) in rx {
+        results.insert(key.clone(), reviews);
+        cache.insert(key, PopEntry { reviews, at: now });
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    save_pop_cache(&cache);
+    results
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +808,7 @@ pub fn fetch_epic_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>,
                     currency: cur,
                     url,
                     image: epic_thumb_url(&epic_wide_image(&el)),
+                    popularity: 0,
                 },
             );
         }
@@ -640,6 +816,18 @@ pub fn fetch_epic_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>,
     if seen.is_empty() {
         if let Some(e) = last_err {
             return Err(e);
+        }
+    }
+    // популярность для Epic: ищем те же игры в Steam и берём число отзывов
+    if !seen.is_empty() {
+        let jobs: Vec<(String, PopSource)> = seen
+            .values()
+            .map(|d| (format!("e:{}", norm_title(&d.title)), PopSource::EpicTitle(d.title.clone())))
+            .collect();
+        let pop = resolve_popularity(jobs);
+        for d in seen.values_mut() {
+            let k = format!("e:{}", norm_title(&d.title));
+            d.popularity = *pop.get(&k).unwrap_or(&0);
         }
     }
     let mut items: Vec<Discount> = seen.into_values().collect();
@@ -875,12 +1063,13 @@ fn parse_steam_discount_rows(results_html: &str, currency: &str) -> Vec<Discount
             currency: currency.to_string(),
             url: format!("https://store.steampowered.com/app/{appid}/"),
             image,
+            popularity: 0,
         });
     }
     out
 }
 
-/// Топ скидок Steam: поиск specials (100 строк) + блок топ-скидок featuredcategories.
+/// Скидки Steam: поиск specials (100 строк) + топ-продажи со скидкой + блок featuredcategories.
 pub fn fetch_steam_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>, String> {
     let cc = if cfg.steam_country.is_empty() { &cfg.country } else { &cfg.steam_country };
     let locale = &cfg.locale;
@@ -901,6 +1090,23 @@ pub fn fetch_steam_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>
             log(&format!("Steam скидки (поиск): {e}"));
             last_err = Some(e);
         }
+    }
+
+    // топ-продажи со скидкой — основа сортировки «по популярности»
+    let mut top_appids: Vec<String> = Vec::new();
+    match steam_search_json(cc, locale, "specials=1&filter=topsellers") {
+        Ok(data) => {
+            if let Some(html) = data.get("results_html").and_then(|x| x.as_str()) {
+                for d in parse_steam_discount_rows(html, currency) {
+                    let appid = d.key.trim_start_matches("steam:").to_string();
+                    if !top_appids.contains(&appid) {
+                        top_appids.push(appid.clone());
+                    }
+                    items.entry(appid).or_insert(d);
+                }
+            }
+        }
+        Err(e) => log(&format!("Steam скидки (топ-продажи): {e}")),
     }
 
     let fc_url = format!("https://store.steampowered.com/api/featuredcategories?cc={cc}&l={locale}");
@@ -940,6 +1146,7 @@ pub fn fetch_steam_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>
                         currency: cur.clone(),
                         url: format!("https://store.steampowered.com/app/{appid}/"),
                         image: header.clone(),
+                        popularity: 0,
                     });
                     entry.title = if name.is_empty() { entry.title.clone() } else { name };
                     entry.discount = pct;
@@ -967,6 +1174,20 @@ pub fn fetch_steam_discounts(cfg: &Config, limit: usize) -> Result<Vec<Discount>
             return Err(e);
         }
     }
+
+    // популярность Steam: число отзывов по appid (для топ-продаж со скидкой)
+    if !top_appids.is_empty() {
+        let jobs: Vec<(String, PopSource)> = top_appids
+            .iter()
+            .take(60)
+            .map(|a| (format!("s:{a}"), PopSource::SteamAppid(a.clone())))
+            .collect();
+        let pop = resolve_popularity(jobs);
+        for (appid, d) in items.iter_mut() {
+            d.popularity = *pop.get(&format!("s:{appid}")).unwrap_or(&0);
+        }
+    }
+
     let mut res: Vec<Discount> = items.into_values().collect();
     res.sort_by(|a, b| {
         b.discount

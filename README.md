@@ -18,10 +18,12 @@
 
 ## ✨ Features
 
-- **🔥 Discounts at a glance** — the top 25 deals from Steam and the top 25 from Epic Games in one list:
-  cover, store badge, discount, new price, struck-through old price and how much you save.
-- **🎛 Filters & sorting** — All / Steam / Epic Games; sort by **discount %**, by **savings**, or by **price**.
-  The **Open** button launches the store page in your browser.
+- **🔥 Discounts at a glance** — top deals from Steam and Epic Games in one list: cover, store badge,
+  discount, new price, struck-through old price, how much you save and how many Steam reviews the game has.
+  By default the list is sorted **by popularity**, so well-known games come first.
+- **🎛 Filters & sorting** — All / Steam / Epic Games; sort by **popularity** (default), **discount %**,
+  **savings**, or **price**. The **Open** button launches the store page in your browser.
+  A game that is on sale in both stores is shown once — the cheaper option wins.
 - **🎁 Freebies tab** — what is currently **100% off** in both stores (games and DLC).
   One click opens the card in Epic Games Launcher or Steam, and already-opened items are marked.
 - **🔁 Auto-collect toggle** — when **ON**, the app registers autostart (at sign-in and daily at 19:40),
@@ -83,8 +85,12 @@ Logs: `%APPDATA%\Freebies\logs\app-YYYYMMDD.log`
   `curl.exe`; if curl is missing, the app falls back to `ureq`.
 - **Epic giveaways** — `store-site-backend-static.ak.epicgames.com/freeGamesPromotions`:
   only offers with `discountPercentage == 0`, final price `0` and active dates.
-- **Steam discounts** — `store.steampowered.com/search/results?specials=1` (100 rows) plus
-  `api/featuredcategories` (top specials block); filtered by `discount > 0`, sorted by % and savings.
+- **Steam discounts** — `store.steampowered.com/search/results?specials=1` (100 rows), the
+  top-sellers-on-sale list (`filter=topsellers`) plus `api/featuredcategories` (top specials block).
+- **Popularity** — the number of Steam reviews (`api/appdetails` → `recommendations.total`).
+  Steam games are taken from the top-sellers-on-sale list; Epic titles are matched to Steam by exact
+  normalized name via `api/storesearch`. Review counts are cached in
+  `%APPDATA%\Freebies\popularity.json` for 7 days.
 - **Steam giveaways** — search `maxprice=free&specials=1`, then `api/appdetails` confirms the product
   type and a free licence (`is_free_license` with price 0 or `discount_percent == 100`).
 - **Images** — 176×84 thumbnails downloaded in the background and cached in `%APPDATA%\Freebies\cache\img`
